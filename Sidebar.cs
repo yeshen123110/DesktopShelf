@@ -41,8 +41,14 @@ namespace DesktopShelf
         private readonly Forms.ToolStripMenuItem trayVisibility, trayStartup;
         private readonly DispatcherTimer refreshTimer, hoverTimer, leaveTimer;
         private readonly bool hideAtStartup;
+        private readonly Stack<DesktopItem> folderHistory = new Stack<DesktopItem>();
+        private DesktopItem CurrentFolder { get { return folderHistory.Count == 0 ? null : folderHistory.Peek(); } }
+        private List<DesktopItem> folderItems = new List<DesktopItem>();
+        private int viewVersion;
+        private bool folderLoaded;
         private List<DesktopItem> allItems = new List<DesktopItem>();
         private bool expanded, sliding, loading, loaded, initialRead, restoreIcons, closing, moveWindow;
+        private bool refreshAfterFileChange;
         private int pointerOutsideTicks, displayRefreshRate = 60;
         private IntPtr windowHandle;
         private int windowLeft, windowTop, expandedLeft, collapsedLeft, slideVersion;
@@ -93,6 +99,7 @@ namespace DesktopShelf
             search.TextChanged += (sender, args) => ApplySearch();
             clearSearch.Click += (sender, args) => { search.Clear(); search.Focus(); };
             Find<Button>("Refresh").Click += (sender, args) => Refresh();
+            Find<Button>("Back").Click += (sender, args) => GoUp();
             items.MouseDoubleClick += OpenClickedItem;
             PreviewKeyDown += HandleKey;
 
@@ -354,12 +361,16 @@ namespace DesktopShelf
             loading = true;
             readError = null;
             UpdateStatus();
-            var unresolved = shelfLayout.Added.Where(item => item.Id == null).Select(item => item.Path).ToList();
+            var folder = CurrentFolder;
+            int version = viewVersion;
+            var unresolved = folder == null
+                ? shelfLayout.Added.Where(item => item.Id == null).Select(item => item.Path).ToArray()
+                : new string[0];
             var reader = new Thread(() =>
             {
                 List<DesktopItem> result = null;
                 string error = null;
-                try { result = ShellDesktop.ReadItems(); }
+                try { result = folder == null ? ShellDesktop.ReadItems() : ShellDesktop.ReadFolder(folder.Path); }
                 catch (Exception ex) { error = ex.Message; }
                 var resolved = new List<DesktopItem>();
                 foreach (string path in unresolved)
@@ -367,18 +378,39 @@ namespace DesktopShelf
                     try { resolved.Add(ShellDesktop.ReadPath(path)); }
                     catch (Exception) { /* A missing program remains removable from the sidebar. */ }
                 }
-                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => FinishRefresh(result, resolved, error)));
-            }) { IsBackground = true, Name = "读取 Windows 桌面" };
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => FinishRefresh(version, result, resolved, error)));
+            }) { IsBackground = true, Name = "读取侧栏项目" };
             reader.SetApartmentState(ApartmentState.STA);
             reader.Start();
         }
 
-        private void FinishRefresh(List<DesktopItem> result, List<DesktopItem> resolved, string error)
+        private void RefreshAfterFileChange()
         {
-            if (closing)
+            if (loading)
+                refreshAfterFileChange = true;
+            else
+                Refresh();
+        }
+
+        private void FinishRefresh(int version, List<DesktopItem> result, List<DesktopItem> resolved, string error)
+        {
+            if (closing || version != viewVersion)
                 return;
             loading = false;
+            if (refreshAfterFileChange)
+            {
+                refreshAfterFileChange = false;
+                Refresh();
+                return;
+            }
             readError = error;
+            if (CurrentFolder != null)
+            {
+                folderItems = result ?? new List<DesktopItem>();
+                folderLoaded = result != null;
+                RebuildItems();
+                return;
+            }
             foreach (var item in resolved)
             {
                 int index = shelfLayout.Added.FindIndex(existing => existing.Id == null
@@ -397,7 +429,10 @@ namespace DesktopShelf
                         SetIconsVisible(false);
                 }
             }
-            RebuildItems();
+            bool forceRefresh = result != null && refreshRecycleIcon;
+            if (forceRefresh)
+                refreshRecycleIcon = false;
+            RebuildItems(forceRefresh);
         }
 
         private void ApplySearch()
@@ -405,25 +440,29 @@ namespace DesktopShelf
             var query = search.Text.Trim();
             searchHint.Visibility = search.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             clearSearch.Visibility = search.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
-            var selected = items.SelectedItem as DesktopItem;
+            var selectedPaths = new HashSet<string>(items.SelectedItems.Cast<DesktopItem>().Select(item => item.Path),
+                ShelfLayout.PathComparer);
             var matching = allItems.Where(item =>
                 item.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0).ToList();
             items.ItemsSource = matching;
-            if (selected != null)
-                items.SelectedItem = matching.FirstOrDefault(item => ShelfLayout.PathComparer.Equals(item.Path, selected.Path));
+            foreach (var item in matching.Where(item => selectedPaths.Contains(item.Path)))
+                items.SelectedItems.Add(item);
             UpdateStatus();
         }
 
         private void UpdateStatus()
         {
+            bool browsing = CurrentFolder != null;
+            bool viewLoaded = browsing ? folderLoaded : loaded;
+            string location = browsing ? "文件夹" : "桌面";
             emptyMessage.Visibility = items.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            emptyMessage.Text = !loaded
-                ? (loading ? "正在读取桌面…" : "无法读取桌面，请刷新重试")
-                : (allItems.Count == 0 ? "侧栏暂无项目" : "未找到匹配的项目");
+            emptyMessage.Text = !viewLoaded
+                ? (loading ? "正在读取" + location + "…" : "无法读取" + location + "，请刷新重试")
+                : (allItems.Count == 0 ? (browsing ? "此文件夹为空" : "侧栏暂无项目") : "未找到匹配的项目");
             string count = (items.Items.Count == allItems.Count)
                 ? allItems.Count + " 个项目"
                 : items.Items.Count + " / " + allItems.Count + " 个项目";
-            status.Text = actionError ?? (readError == null ? (loaded ? count : "") : "读取桌面失败，请重试");
+            status.Text = actionError ?? (readError == null ? (viewLoaded ? count : "") : "读取" + location + "失败，请重试");
             status.ToolTip = actionError ?? readError;
         }
 
@@ -431,6 +470,11 @@ namespace DesktopShelf
         {
             if (args.Key == Key.Escape && expanded)
                 SetExpanded(false);
+            else if (args.SystemKey == Key.Left && (Keyboard.Modifiers & ModifierKeys.Alt) != 0 && CurrentFolder != null)
+                GoUp();
+            else if (args.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control
+                && !search.IsKeyboardFocusWithin && lastMove.Count > 0)
+                UndoMove();
             else if (args.Key == Key.F5)
                 Refresh();
             else if (args.Key == Key.Enter && (search.IsKeyboardFocusWithin || items.IsKeyboardFocusWithin))
@@ -447,12 +491,18 @@ namespace DesktopShelf
                 OpenItem(row.Content as DesktopItem);
         }
 
-        private void OpenItem(DesktopItem item)
+        private void OpenItem(DesktopItem item, bool browseFolder = true)
         {
             if (item == null)
                 return;
             try
             {
+                if (browseFolder && IsFolder(item))
+                {
+                    folderHistory.Push(item);
+                    ChangeFolderView();
+                    return;
+                }
                 ShellDesktop.Open(item);
                 actionError = null;
                 SetExpanded(false);
@@ -465,6 +515,45 @@ namespace DesktopShelf
             }
         }
 
+        private static bool IsFolder(DesktopItem item)
+        {
+            return item != null && Path.IsPathRooted(item.Path) && Directory.Exists(item.Path);
+        }
+
+        private void GoUp()
+        {
+            if (folderHistory.Count == 0)
+                return;
+            folderHistory.Pop();
+            ChangeFolderView();
+        }
+
+        private void ChangeFolderView()
+        {
+            viewVersion++;
+            loading = false;
+            refreshAfterFileChange = false;
+            folderItems = new List<DesktopItem>();
+            folderLoaded = false;
+            readError = actionError = null;
+            var folder = CurrentFolder;
+            Find<Button>("Back").Visibility = folder == null ? Visibility.Collapsed : Visibility.Visible;
+            Find<Button>("AddItem").Visibility = folder == null ? Visibility.Visible : Visibility.Collapsed;
+            var title = Find<TextBlock>("ViewTitle");
+            title.Text = folder == null ? "桌面" : folder.Name;
+            title.ToolTip = folder == null ? null : folder.Path;
+            searchHint.Text = folder == null ? "搜索桌面项目" : "搜索当前文件夹";
+            AutomationProperties.SetName(search, searchHint.Text);
+            AutomationProperties.SetName(items, folder == null ? "桌面项目" : "文件夹项目");
+            items.SelectedItem = null;
+            search.Clear();
+            RebuildItems();
+            var scroller = listScroller ?? FindScroller(items);
+            if (scroller != null)
+                scroller.ScrollToTop();
+            Refresh();
+        }
+
         private void UpdateOptions()
         {
             var visible = ShellDesktop.IconsVisible();
@@ -473,6 +562,7 @@ namespace DesktopShelf
             using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
                 startupOption.IsChecked = trayStartup.Checked = key != null && key.GetValue(RunName) != null;
             startupOption.Header = "登录时启动";
+            undoOption.IsEnabled = lastMove.Count > 0;
             UpdateRestoreMenu();
         }
 

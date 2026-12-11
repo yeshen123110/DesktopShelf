@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace DesktopShelf
 {
@@ -21,6 +23,7 @@ namespace DesktopShelf
 
     internal static class ShellDesktop
     {
+        public const string RecycleBinPath = "::{645FF040-5081-101B-9F08-00AA002F954E}";
         private const uint WindowCommand = 0x0111;
         private const string HiddenIconsKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel";
         // Explorer's desktop context-menu command for "Show desktop icons".
@@ -109,18 +112,38 @@ namespace DesktopShelf
 
         public static List<DesktopItem> ReadApps()
         {
+            var apps = ReadShellFolder("shell:AppsFolder", 0x60);
+            foreach (var app in apps)
+            {
+                if (!app.Path.StartsWith("::", StringComparison.Ordinal)
+                    && !app.Path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)
+                    && !Path.IsPathRooted(app.Path))
+                    app.Path = @"shell:AppsFolder\" + app.Path;
+            }
+            return apps;
+        }
+
+        public static List<DesktopItem> ReadFolder(string path)
+        {
+            uint settings;
+            SHGetSettings(out settings, 0x00000001);
+            return ReadShellFolder(path, 0x60 | ((settings & 1) != 0 ? 0x80u : 0));
+        }
+
+        private static List<DesktopItem> ReadShellFolder(string folderPath, uint flags)
+        {
             IntPtr parent;
-            SHParseDisplayName("shell:AppsFolder", IntPtr.Zero, out parent, 0, IntPtr.Zero);
+            SHParseDisplayName(folderPath, IntPtr.Zero, out parent, 0, IntPtr.Zero);
             IShellFolder folder = null;
             IEnumIdList enumeration = null;
-            var apps = new List<DesktopItem>();
+            var items = new List<DesktopItem>();
             try
             {
                 var folderId = typeof(IShellFolder).GUID;
                 SHBindToObject(IntPtr.Zero, parent, IntPtr.Zero, ref folderId, out folder);
-                folder.EnumObjects(IntPtr.Zero, 0x60, out enumeration);
+                folder.EnumObjects(IntPtr.Zero, flags, out enumeration);
                 if (enumeration == null)
-                    return apps;
+                    return items;
                 while (true)
                 {
                     IntPtr relative;
@@ -136,11 +159,7 @@ namespace DesktopShelf
                         string path, name;
                         SHGetNameFromIDList(id, 0x80028000, out path);
                         SHGetNameFromIDList(id, 0, out name);
-                        if (!path.StartsWith("::", StringComparison.Ordinal)
-                            && !path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)
-                            && !Path.IsPathRooted(path))
-                            path = @"shell:AppsFolder\" + path;
-                        apps.Add(ReadItem(id, name, path));
+                        items.Add(ReadItem(id, name, path));
                     }
                     finally
                     {
@@ -155,8 +174,8 @@ namespace DesktopShelf
                 Release(folder);
                 Marshal.FreeCoTaskMem(parent);
             }
-            apps.Sort((left, right) => StringComparer.CurrentCultureIgnoreCase.Compare(left.Name, right.Name));
-            return apps;
+            items.Sort((left, right) => StringComparer.CurrentCultureIgnoreCase.Compare(left.Name, right.Name));
+            return items;
         }
 
         private static DesktopItem ReadItem(IntPtr id, string name, string path)
@@ -180,6 +199,121 @@ namespace DesktopShelf
                 }
             }
             return item;
+        }
+
+        public static List<FolderMove> PrepareFolderMoves(IEnumerable<string> sources, string folder)
+        {
+            var moves = new List<FolderMove>();
+            var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string source in sources)
+            {
+                string fullSource = Path.GetFullPath(source);
+                string sourcePrefix = fullSource.TrimEnd(Path.DirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                string folderPath = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar)
+                    + Path.DirectorySeparatorChar;
+                if (folderPath.StartsWith(sourcePrefix, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("不能把文件夹移入自身或其子文件夹。");
+                string destination = Path.Combine(folderPath, Path.GetFileName(fullSource));
+                if (!destinations.Add(destination) || File.Exists(destination) || Directory.Exists(destination))
+                    throw new IOException("目标文件夹里已有同名项目：" + Path.GetFileName(fullSource));
+                moves.Add(new FolderMove(fullSource, destination));
+            }
+            return moves;
+        }
+
+        internal sealed class FolderMove
+        {
+            public string Source { get; private set; }
+            private readonly string destination;
+            private readonly FileIdentity identity;
+
+            public FolderMove(string source, string destination)
+            {
+                Source = source;
+                this.destination = destination;
+                identity = ReadIdentity(source);
+            }
+
+            public void Apply()
+            {
+                VerifyIdentity(Source);
+                MovePath(Source, destination);
+            }
+
+            public void Undo()
+            {
+                VerifyIdentity(destination);
+                if (File.Exists(Source) || Directory.Exists(Source))
+                    throw new IOException("原位置已有同名项目：" + Path.GetFileName(Source));
+                MovePath(destination, Source);
+            }
+
+            private void VerifyIdentity(string path)
+            {
+                var actual = ReadIdentity(path);
+                if (actual.Volume != identity.Volume || actual.IndexHigh != identity.IndexHigh
+                    || actual.IndexLow != identity.IndexLow)
+                    throw new IOException("项目已被替换：" + Path.GetFileName(Source));
+            }
+        }
+
+        private static FileIdentity ReadIdentity(string path)
+        {
+            // Share delete and open reparse points themselves so links are identified by their own file IDs.
+            using (var handle = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))
+            {
+                FileIdentity identity;
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out identity))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return identity;
+            }
+        }
+
+        private static void MovePath(string source, string destination)
+        {
+            // A same-volume rename preserves the identity used for undo and never overwrites a name.
+            if (!MoveFileEx(source, destination, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        public static void EmptyRecycleBin(IntPtr owner)
+        {
+            // With no suppression flags, Windows asks before permanently deleting the contents.
+            int result = SHEmptyRecycleBin(owner, null, 0);
+            if (result != unchecked((int)0x800704C7) && result != unchecked((int)0x80004004))
+                Marshal.ThrowExceptionForHR(result);
+        }
+
+        public static string CreateFolder(string parent, string name)
+        {
+            name = name.Trim();
+            if (name.Length == 0 || name.Length > 255 || name.EndsWith(".", StringComparison.Ordinal)
+                || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                throw new ArgumentException("请输入有效的文件夹名称。");
+
+            string stem = name.Split('.')[0].TrimEnd();
+            if (Regex.IsMatch(stem, @"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                throw new ArgumentException("该名称由 Windows 保留，请换一个名字。");
+
+            string path = Path.Combine(parent, name);
+            if (!CreateDirectory(path, IntPtr.Zero))
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 80 || error == 183)
+                    throw new IOException("桌面上已有同名项目。");
+                throw new Win32Exception(error);
+            }
+            return path;
+        }
+
+        public static void ShowFileLocation(string path)
+        {
+            IntPtr id;
+            SHParseDisplayName(path, IntPtr.Zero, out id, 0, IntPtr.Zero);
+            try { SHOpenFolderAndSelectItems(id, 0, IntPtr.Zero, 0); }
+            finally { Marshal.FreeCoTaskMem(id); }
         }
 
         public static void Open(DesktopItem item)
@@ -288,10 +422,30 @@ namespace DesktopShelf
             public IntPtr Icon, Process;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileIdentity
+        {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
         [DllImport("shell32.dll", PreserveSig = false)]
         private static extern void SHGetDesktopFolder(out IShellFolder folder);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
         private static extern void SHParseDisplayName(string name, IntPtr bindContext, out IntPtr id, uint mask, IntPtr attributes);
+        [DllImport("shell32.dll", PreserveSig = false)]
+        private static extern void SHOpenFolderAndSelectItems(IntPtr id, uint count, IntPtr selection, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateDirectory(string name, IntPtr securityAttributes);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint sharing, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileIdentity information);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string source, string destination, uint flags);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHEmptyRecycleBin(IntPtr owner, string rootPath, uint flags);
         [DllImport("shell32.dll", PreserveSig = false)]
         private static extern void SHBindToObject(IntPtr parent, IntPtr id, IntPtr bindContext,
             ref Guid interfaceId, out IShellFolder folder);

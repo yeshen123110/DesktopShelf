@@ -77,7 +77,13 @@
             <ColumnDefinition Width="Auto"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <TextBlock Text="桌面" VerticalAlignment="Center" FontSize="26" FontWeight="SemiBold"/>
+          <DockPanel VerticalAlignment="Center" Margin="0,0,6,0">
+            <Button x:Name="Back" DockPanel.Dock="Left" Width="32" Height="34" Margin="0,0,6,0"
+                    Visibility="Collapsed" Content="&#xE72B;" FontFamily="Segoe MDL2 Assets" FontSize="15"
+                    ToolTip="返回上一层 (Alt+左箭头)" AutomationProperties.Name="返回上一层"/>
+            <TextBlock x:Name="ViewTitle" Text="桌面" VerticalAlignment="Center" FontSize="26"
+                       FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
           <Button x:Name="AddItem" Grid.Column="1" Width="34" Height="34" Margin="0,0,6,0" Content="&#xE710;"
                   Background="{DynamicResource AccentFill}" BorderBrush="{DynamicResource AccentStroke}"
                   Foreground="{DynamicResource AccentInk}" FontFamily="Segoe MDL2 Assets" FontSize="14" ToolTip="添加项目"
@@ -117,6 +123,7 @@
           </Grid>
         </Border>
         <ListBox x:Name="Items" Grid.Row="2" Margin="12,0,10,6" Background="Transparent" BorderThickness="0"
+                 SelectionMode="Extended"
                  AutomationProperties.Name="桌面项目" HorizontalContentAlignment="Stretch"
                  ScrollViewer.VerticalScrollBarVisibility="Auto"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="False">
